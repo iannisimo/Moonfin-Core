@@ -22,14 +22,11 @@ add_executable(${BINARY_NAME}
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(HDR_VIDEO REQUIRED IMPORTED_TARGET
   wayland-client wayland-egl egl mpv)
-pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.41)
-pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
-foreach(protocol
-    "staging/color-management/color-management-v1"
-    "stable/viewporter/viewporter")
-  get_filename_component(name "${protocol}" NAME)
-  set(xml "${WAYLAND_PROTOCOLS_DIR}/${protocol}.xml")
+# Vendored from wayland-protocols 1.49: color-management-v1 needs 1.41, newer
+# than the build hosts' distros ship.
+foreach(name "color-management-v1" "viewporter")
+  set(xml "${CMAKE_CURRENT_SOURCE_DIR}/protocols/${name}.xml")
   add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${name}-client-protocol.h"
            "${CMAKE_CURRENT_BINARY_DIR}/${name}-protocol.c"

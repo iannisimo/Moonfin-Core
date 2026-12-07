@@ -110,6 +110,7 @@ struct VideoSurface {
   bool rendering = false;
   FlMethodCall* pending_attach = nullptr;
   FlMethodCall* pending_detach = nullptr;
+  guint detach_timeout = 0;
   // A render thread that would not stop keeps this struct alive.
   bool abandoned = false;
 
@@ -140,7 +141,8 @@ void OnGlobal(void* data, wl_registry* registry, uint32_t name,
   auto* s = static_cast<VideoSurface*>(data);
   if (strcmp(interface, wl_compositor_interface.name) == 0) {
     s->compositor = static_cast<wl_compositor*>(
-        wl_registry_bind(registry, name, &wl_compositor_interface, 4));
+        wl_registry_bind(registry, name, &wl_compositor_interface,
+                         version < 4 ? version : 4));
   } else if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
     s->subcompositor = static_cast<wl_subcompositor*>(
         wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
@@ -151,7 +153,6 @@ void OnGlobal(void* data, wl_registry* registry, uint32_t name,
     s->manager = static_cast<wp_color_manager_v1*>(
         wl_registry_bind(registry, name, &wp_color_manager_v1_interface, 1));
   }
-  (void)version;
 }
 
 void OnGlobalRemove(void*, wl_registry*, uint32_t) {}
@@ -415,8 +416,26 @@ gboolean OnRenderStopped(gpointer data) {
     g_object_unref(s->pending_attach);
     s->pending_attach = nullptr;
   }
+  if (s->detach_timeout != 0) {
+    g_source_remove(s->detach_timeout);
+    s->detach_timeout = 0;
+  }
   if (s->pending_detach != nullptr) {
     RespondBool(s->pending_detach, true);
+    g_object_unref(s->pending_detach);
+    s->pending_detach = nullptr;
+  }
+  return G_SOURCE_REMOVE;
+}
+
+// The render thread is stuck: answer the detach with false, so the caller
+// leaves the core alone instead of waiting on it.
+gboolean OnDetachTimeout(gpointer data) {
+  auto* s = static_cast<VideoSurface*>(data);
+  s->detach_timeout = 0;
+  if (s->pending_detach != nullptr) {
+    g_warning("HDR video: the render thread did not stop");
+    RespondBool(s->pending_detach, false);
     g_object_unref(s->pending_detach);
     s->pending_detach = nullptr;
   }
@@ -765,11 +784,13 @@ void StopRendering(VideoSurface* s) {
   s->wake.notify_one();
 }
 
-void DestroySurface(VideoSurface* s) {
+// Returns false when the render thread had to be left running: it still uses
+// the mpv core, which must then outlive it.
+bool DestroySurface(VideoSurface* s) {
   if (s->rendering) {
     StopRendering(s);
-    // A swap waits on the compositor's frame callback; give it a moment to
-    // come back, and leave the thread behind rather than hang the UI.
+    // A swap can wait on the compositor releasing a buffer; give it a moment,
+    // and leave the thread behind rather than hang the UI.
     for (int i = 0; i < 100 && s->rendering; i++) {
       g_main_context_iteration(nullptr, FALSE);
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -778,9 +799,10 @@ void DestroySurface(VideoSurface* s) {
       g_warning("HDR video: the render thread did not stop");
       s->thread.detach();
       s->abandoned = true;
-      return;
+      return false;
     }
   }
+  if (s->detach_timeout != 0) g_source_remove(s->detach_timeout);
   if (s->feedback) wp_color_management_surface_feedback_v1_destroy(s->feedback);
   if (s->color_surface) wp_color_management_surface_v1_destroy(s->color_surface);
   if (s->viewport) wp_viewport_destroy(s->viewport);
@@ -795,6 +817,7 @@ void DestroySurface(VideoSurface* s) {
   wl_display_flush(s->display);
   wl_event_queue_destroy(s->queue);
   delete s;
+  return true;
 }
 
 // Geometry arrives in physical pixels relative to the Flutter view, as on
@@ -925,12 +948,12 @@ void HandleMethod(FlMethodChannel*, FlMethodCall* call, gpointer) {
       return;
     }
     s->pending_detach = FL_METHOD_CALL(g_object_ref(call));
+    s->detach_timeout = g_timeout_add(2000, OnDetachTimeout, s);
     StopRendering(s);
   } else if (strcmp(method, "destroy") == 0) {
     g_surface = nullptr;
     SetUnderlay(false);
-    DestroySurface(s);
-    Respond(call, FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)));
+    RespondBool(call, DestroySurface(s));
   } else {
     Respond(call, FL_METHOD_RESPONSE(fl_method_not_implemented_response_new()));
   }

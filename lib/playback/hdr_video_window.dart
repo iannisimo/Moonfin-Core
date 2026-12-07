@@ -150,27 +150,33 @@ class HdrVideoWindow {
   }
 
   /// Linux only: stops rendering and frees the render context. mpv's `vo`
-  /// must be off it first, or freeing waits on the core.
-  Future<void> detach() async {
-    if (_handle == null) return;
+  /// must be off it first, or freeing waits on the core. False when the
+  /// render thread would not stop and still holds the render context.
+  Future<bool> detach() async {
+    if (_handle == null) return true;
+    var stopped = true;
     try {
-      await _channel.invokeMethod<bool>('detach');
+      stopped = await _channel.invokeMethod<bool>('detach') ?? true;
     } on PlatformException {
       // Destroying the window stops the render thread as well.
     }
     outputHdr.value = null;
+    return stopped;
   }
 
-  Future<void> destroy() async {
-    if (_handle == null) return;
+  /// False on Linux when the render thread would not stop: it still uses the
+  /// mpv core, which must then be left alive.
+  Future<bool> destroy() async {
+    if (_handle == null) return true;
     _handle = null;
     _geometry = null;
     _visible = false;
     outputHdr.value = null;
     try {
-      await _channel.invokeMethod<void>('destroy');
+      return await _channel.invokeMethod<bool>('destroy') ?? true;
     } on PlatformException {
       // The window goes with the runner either way.
+      return true;
     }
   }
 }

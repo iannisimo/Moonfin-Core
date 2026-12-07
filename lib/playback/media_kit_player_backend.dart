@@ -1957,22 +1957,38 @@ class MediaKitPlayerBackend extends PlayerBackend
   Future<bool> _handOverToLinuxSurface(
     NativePlayer native, {
     required bool fileLoaded,
+  }) {
+    final handover = _runLinuxHandover(native, fileLoaded: fileLoaded);
+    _linuxHandover = handover;
+    return handover;
+  }
+
+  /// The Linux handover in flight, which disposal waits out before touching
+  /// the surface or the core.
+  Future<bool>? _linuxHandover;
+
+  Future<bool> _runLinuxHandover(
+    NativePlayer native, {
+    required bool fileLoaded,
   }) async {
     String? sid;
     try {
       sid = await _tryNativeGetProperty(native, 'sid');
       await _captureNativeRenderState(native);
       final mpv = await _player.handle;
+      if (_isDisposed) return false;
 
       await _nativeSetProperty(native, 'vo', 'null');
       await _mediaKitVideoChannel.invokeMethod<void>(
         'VideoOutputManager.Dispose',
         {'handle': mpv.toString()},
       );
+      if (_isDisposed) return false;
       if (!await hdrOutput.window.attach(mpv)) {
         await _restoreTexturePath(native, sid: sid);
         return false;
       }
+      if (_isDisposed) return false;
       await _nativeSetProperty(native, 'vo', 'libmpv');
       await _reapplyCustomMpvConfOverNativeWindow(native);
 
@@ -2001,9 +2017,16 @@ class MediaKitPlayerBackend extends PlayerBackend
     NativePlayer native, {
     String? sid,
   }) async {
+    if (_isDisposed) return;
     try {
       await _nativeSetProperty(native, 'vo', 'null');
-      await hdrOutput.window.detach();
+      if (!await hdrOutput.window.detach()) {
+        // Its render context is still on the core, and mpv allows one, so
+        // media_kit's cannot be built again.
+        debugPrint('[HDR] render thread stuck; video output not restored');
+        return;
+      }
+      if (_isDisposed) return;
       final mpv = await _player.handle;
       await _mediaKitVideoChannel.invokeMethod<void>(
         'VideoOutputManager.Create',
@@ -4453,6 +4476,12 @@ class MediaKitPlayerBackend extends PlayerBackend
   }
 
   Future<void> _disposePlayer() async {
+    if (PlatformDetection.isLinux) {
+      // A handover or hand-back still running would carry on against a
+      // surface and core being torn down.
+      await _linuxHandover?.catchError((Object _) => false);
+      await _nativeRelease;
+    }
     // The Linux surface holds a render context on this mpv core, which must
     // be freed before the core is destroyed.
     if (PlatformDetection.isLinux && hdrOutput.window.handle != null) {
@@ -4460,7 +4489,12 @@ class MediaKitPlayerBackend extends PlayerBackend
       if (native is NativePlayer) {
         await _tryNativeSetProperty(native, 'vo', 'null');
       }
-      await hdrOutput.window.destroy();
+      if (!await hdrOutput.window.destroy()) {
+        // The render thread still uses the core: leaking it beats freeing it
+        // under the thread.
+        debugPrint('[HDR] render thread stuck; mpv core left alive');
+        return;
+      }
     }
     await MpvPlayerRegistry.instance.dispose(_player);
   }

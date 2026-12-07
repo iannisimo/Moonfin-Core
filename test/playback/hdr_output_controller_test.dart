@@ -35,10 +35,11 @@ class _FakeWindow implements HdrVideoWindow {
   }
 
   @override
-  Future<void> destroy() async {
+  Future<bool> destroy() async {
     destroyCalls++;
     handle = null;
     log.add('destroy');
+    return true;
   }
 
   @override
@@ -67,7 +68,10 @@ class _FakeWindow implements HdrVideoWindow {
   }
 
   @override
-  Future<void> detach() async => log.add('detach');
+  Future<bool> detach() async {
+    log.add('detach');
+    return true;
+  }
 }
 
 void main() {
