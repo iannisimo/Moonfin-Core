@@ -5693,6 +5693,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     builder: (_, _, _) => _buildSeekbarContent(),
   );
 
+  static bool _sameSecond(Duration a, Duration b) => a.inSeconds == b.inSeconds;
+
   Widget _buildSeekbarContent() {
     // The slot layout only changes from the settings screen, so resolve it
     // here instead of on every position tick inside the stream builders.
@@ -5704,8 +5706,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     final belowRightSlot = _prefs.get(UserPreferences.playbackTimeBelowRight);
     final use24Hour = _prefs.get(UserPreferences.use24HourClock);
     final showChapterMarks = _prefs.get(UserPreferences.showChapterMarkers);
+    // mpv reports the position on every video frame, and each rebuild here
+    // repaints the whole view. The labels show whole seconds, and the bar
+    // moves less than a pixel in one, so a rebuild per second is enough.
     return StreamBuilder<Duration>(
-      stream: _state.positionStream,
+      stream: _state.positionStream.distinct(_sameSecond),
       initialData: _state.position,
       builder: (context, posSnap) {
         return StreamBuilder<Duration>(
@@ -5713,7 +5718,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           initialData: _state.duration,
           builder: (context, durSnap) {
             return StreamBuilder<Duration>(
-              stream: _state.bufferStream,
+              stream: _state.bufferStream.distinct(_sameSecond),
               initialData: _state.buffer,
               builder: (context, bufferSnap) {
                 final position = _castOwnsTransport
