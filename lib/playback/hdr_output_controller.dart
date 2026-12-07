@@ -130,6 +130,10 @@ class HdrOutputController {
   /// for it means the first frames go through the texture and the picture
   /// flashes when mpv moves over. The caller vouches that a player screen is
   /// coming and stands down if none does.
+  /// The engagement decision in flight, if any. Disposal waits it out, since
+  /// it ends in a handover that uses the mpv core.
+  Future<int?>? get pendingDecision => _decision;
+
   Future<int?> maybeEngage({
     required VideoRenderer renderer,
     required bool isHdrContent,

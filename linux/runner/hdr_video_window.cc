@@ -125,6 +125,9 @@ struct VideoSurface {
   bool visible = false;
   bool redraw = false;
   bool quit = false;
+  // Set when mpv's target-* options may have been overwritten (a custom
+  // mpv.conf applied over them), so the thread sets them again.
+  bool retarget = false;
   std::thread thread;
   mpv_handle* mpv = nullptr;
 };
@@ -591,8 +594,11 @@ void RenderThread(VideoSurface* s) {
   int wakeups = 0, frames = 0;
   auto last_report = std::chrono::steady_clock::now();
 
+  // What the surface was last sized to, apart from the buffer itself: a
+  // scale change can keep the same buffer size.
+  int dest_width = 0, dest_height = 0, dest_scale = 0;
   while (ok) {
-    bool visible;
+    bool visible, retarget;
     int logical_width, logical_height, scale;
     {
       std::unique_lock<std::mutex> lock(s->mutex);
@@ -602,6 +608,8 @@ void RenderThread(VideoSurface* s) {
                        [s] { return s->redraw || s->quit; });
       if (s->quit) break;
       s->redraw = false;
+      retarget = s->retarget;
+      s->retarget = false;
       visible = s->visible;
       logical_width = s->logical_width;
       logical_height = s->logical_height;
@@ -614,12 +622,18 @@ void RenderThread(VideoSurface* s) {
         resized = true;
       }
     }
-    if (resized && logical_width > 0 && logical_height > 0) {
+    if (logical_width > 0 && logical_height > 0 &&
+        (logical_width != dest_width || logical_height != dest_height ||
+         scale != dest_scale)) {
       if (s->viewport != nullptr) {
         wp_viewport_set_destination(s->viewport, logical_width, logical_height);
       } else {
         wl_surface_set_buffer_scale(s->surface, scale);
       }
+      dest_width = logical_width;
+      dest_height = logical_height;
+      dest_scale = scale;
+      resized = true;
     }
 
     wl_display_dispatch_queue_pending(s->display, s->queue);
@@ -627,6 +641,8 @@ void RenderThread(VideoSurface* s) {
       s->preferred_changed = false;
       apply(true);
       resized = true;
+    } else if (retarget) {
+      apply(false);
     }
 
     // Required after every update callback under advanced control.
@@ -643,6 +659,18 @@ void RenderThread(VideoSurface* s) {
     }
 
     if (!visible || logical_width <= 0) {
+      // mpv holds a frame nobody takes for a while before dropping it, which
+      // stalls playback; skipping takes it without drawing.
+      if (new_frame) {
+        int skip = 1;
+        mpv_render_param skip_params[] = {
+            {MPV_RENDER_PARAM_SKIP_RENDERING, &skip},
+            {MPV_RENDER_PARAM_INVALID, nullptr},
+        };
+        if (mpv_render_context_render(render, skip_params) >= 0) {
+          mpv_render_context_report_swap(render);
+        }
+      }
       // A hidden surface gets no frame callbacks, so a swap would wait
       // forever; unmapping also keeps a stale frame from showing later.
       if (mapped) {
@@ -730,8 +758,12 @@ VideoSurface* CreateSurface() {
   wl_registry_add_listener(s->registry, &kRegistryListener, s);
   Roundtrip(s);
 
+  // Without a viewport the surface scales with wl_surface.set_buffer_scale,
+  // which needs version 3.
   if (s->compositor == nullptr || s->subcompositor == nullptr ||
-      s->parent == nullptr) {
+      s->parent == nullptr ||
+      (s->viewporter == nullptr &&
+       wl_proxy_get_version(reinterpret_cast<wl_proxy*>(s->compositor)) < 3)) {
     g_warning("HDR video: the compositor lacks subsurfaces");
     // Nothing that needs a careful teardown exists yet.
     if (s->compositor) wl_compositor_destroy(s->compositor);
@@ -922,11 +954,14 @@ void HandleMethod(FlMethodChannel*, FlMethodCall* call, gpointer) {
     Respond(call, FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)));
   } else if (strcmp(method, "attach") == 0) {
     // Answered from the render thread once mpv's render context exists.
+    auto* mpv = reinterpret_cast<mpv_handle*>(ArgInt(args, "mpv"));
     if (s->rendering || s->pending_attach != nullptr) {
-      RespondBool(call, s->rendering && s->pending_attach == nullptr);
+      // The context serves one core; another player has to wait for it.
+      RespondBool(call, s->rendering && s->pending_attach == nullptr &&
+                            mpv == s->mpv);
       return;
     }
-    s->mpv = reinterpret_cast<mpv_handle*>(ArgInt(args, "mpv"));
+    s->mpv = mpv;
     if (s->mpv == nullptr) {
       RespondBool(call, false);
       return;
@@ -935,10 +970,21 @@ void HandleMethod(FlMethodChannel*, FlMethodCall* call, gpointer) {
     s->quit = false;
     s->rendering = true;
     s->thread = std::thread(RenderThread, s);
+  } else if (strcmp(method, "retarget") == 0) {
+    {
+      std::lock_guard<std::mutex> lock(s->mutex);
+      s->retarget = true;
+      s->redraw = true;
+      s->wake.notify_one();
+    }
+    Respond(call, FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)));
   } else if (strcmp(method, "detach") == 0) {
     // Answered once the render context is freed. mpv's video output must
-    // already be off it, or freeing waits on the core.
-    if (!s->rendering) {
+    // already be off it, or freeing waits on the core. A core the context
+    // does not serve has nothing to free here, and must not stop the one it
+    // does.
+    auto* mpv = reinterpret_cast<mpv_handle*>(ArgInt(args, "mpv"));
+    if (!s->rendering || (mpv != nullptr && mpv != s->mpv)) {
       RespondBool(call, true);
       return;
     }
@@ -951,6 +997,13 @@ void HandleMethod(FlMethodChannel*, FlMethodCall* call, gpointer) {
     s->detach_timeout = g_timeout_add(2000, OnDetachTimeout, s);
     StopRendering(s);
   } else if (strcmp(method, "destroy") == 0) {
+    // The surface is shared: a player whose core it is not rendering leaves
+    // it to the one it is.
+    auto* mpv = reinterpret_cast<mpv_handle*>(ArgInt(args, "mpv"));
+    if (s->rendering && mpv != nullptr && mpv != s->mpv) {
+      RespondBool(call, true);
+      return;
+    }
     g_surface = nullptr;
     SetUnderlay(false);
     RespondBool(call, DestroySurface(s));

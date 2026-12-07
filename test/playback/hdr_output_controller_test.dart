@@ -72,6 +72,12 @@ class _FakeWindow implements HdrVideoWindow {
     log.add('detach');
     return true;
   }
+
+  @override
+  Future<void> retarget() async => log.add('retarget');
+
+  @override
+  bool renderThreadStuck = false;
 }
 
 void main() {

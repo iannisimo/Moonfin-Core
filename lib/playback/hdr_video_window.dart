@@ -139,6 +139,7 @@ class HdrVideoWindow {
   /// up. Returns whether the render context was created.
   Future<bool> attach(int mpvHandle) async {
     if (_handle == null) return false;
+    _mpv = mpvHandle;
     try {
       return await _channel.invokeMethod<bool>('attach', {
             'mpv': mpvHandle,
@@ -156,13 +157,34 @@ class HdrVideoWindow {
     if (_handle == null) return true;
     var stopped = true;
     try {
-      stopped = await _channel.invokeMethod<bool>('detach') ?? true;
+      stopped =
+          await _channel.invokeMethod<bool>('detach', {'mpv': _mpv}) ?? true;
     } on PlatformException {
       // Destroying the window stops the render thread as well.
     }
+    if (!stopped) renderThreadStuck = true;
     outputHdr.value = null;
     return stopped;
   }
+
+  /// Linux only: has the runner set mpv's target-* options again, after a
+  /// custom mpv.conf was applied over the ones it set for the surface.
+  Future<void> retarget() async {
+    if (_handle == null || _mpv == null) return;
+    try {
+      await _channel.invokeMethod<void>('retarget');
+    } on PlatformException {
+      // Nothing is attached any more.
+    }
+  }
+
+  /// The mpv core last attached, so a runner shared between players acts only
+  /// for the one it renders.
+  int? _mpv;
+
+  /// Linux only: a render thread was left running on the core, so the core
+  /// must never be freed. Outlives the window handle on purpose.
+  bool renderThreadStuck = false;
 
   /// False on Linux when the render thread would not stop: it still uses the
   /// mpv core, which must then be left alive.
@@ -172,11 +194,19 @@ class HdrVideoWindow {
     _geometry = null;
     _visible = false;
     outputHdr.value = null;
+    final mpv = _mpv;
+    _mpv = null;
+    var stopped = true;
     try {
-      return await _channel.invokeMethod<bool>('destroy') ?? true;
+      stopped = await _channel.invokeMethod<bool>(
+            'destroy',
+            mpv == null ? null : {'mpv': mpv},
+          ) ??
+          true;
     } on PlatformException {
       // The window goes with the runner either way.
-      return true;
     }
+    if (!stopped) renderThreadStuck = true;
+    return stopped;
   }
 }

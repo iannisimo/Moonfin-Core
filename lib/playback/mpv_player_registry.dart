@@ -16,6 +16,7 @@ class MpvPlayerRegistry {
   static const Duration _disposeTimeout = Duration(seconds: 2);
 
   final Map<Player, Future<void>?> _live = {};
+  final Map<Player, Future<bool> Function()> _beforeDispose = {};
   bool _shuttingDown = false;
 
   Player create({PlayerConfiguration configuration = const PlayerConfiguration()}) {
@@ -31,13 +32,27 @@ class MpvPlayerRegistry {
     return player;
   }
 
+  /// Runs [release] before [player] is disposed, on every path that disposes
+  /// it, app exit included. A false result leaves the player undisposed: its
+  /// core is still in use outside media_kit.
+  void beforeDispose(Player player, Future<bool> Function() release) {
+    _beforeDispose[player] = release;
+  }
+
   /// A dispose that's already running is shared so exit waits for it, and a
   /// disposed player is skipped since media_kit throws on a second dispose.
   Future<void> dispose(Player player) {
     if (!_live.containsKey(player)) return Future<void>.value();
-    return _live[player] ??= player.dispose().whenComplete(() {
+    return _live[player] ??= _dispose(player).whenComplete(() {
       _live.remove(player);
+      _beforeDispose.remove(player);
     });
+  }
+
+  Future<void> _dispose(Player player) async {
+    final release = _beforeDispose[player];
+    if (release != null && !await release()) return;
+    await player.dispose();
   }
 
   /// New players are refused once this starts, since one created after the
