@@ -3,6 +3,7 @@
 #include <flutter_linux/flutter_linux.h>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "hdr_video_window.h"
 #include "native_game.h"
 
 struct _MyApplication {
@@ -310,6 +311,7 @@ static void my_application_activate(GApplication* application) {
   my_application_set_window_icon(window);
 
   gtk_window_set_default_size(window, 1280, 720);
+  moonfin_hdr_video_prepare_window(window);
   gtk_widget_show(GTK_WIDGET(window));
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
@@ -323,6 +325,7 @@ static void my_application_activate(GApplication* application) {
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
   moonfin_game_register(fl_view_get_engine(view));
+  moonfin_hdr_video_register(view, window);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

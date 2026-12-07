@@ -56,6 +56,18 @@ class _FakeWindow implements HdrVideoWindow {
   @override
   void transferOwnership({required Object from, required Object to}) =>
       log.add('transfer');
+
+  @override
+  final ValueNotifier<bool?> outputHdr = ValueNotifier<bool?>(null);
+
+  @override
+  Future<bool> attach(int mpvHandle) async {
+    log.add('attach');
+    return true;
+  }
+
+  @override
+  Future<void> detach() async => log.add('detach');
 }
 
 void main() {

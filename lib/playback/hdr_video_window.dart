@@ -3,23 +3,35 @@ import 'package:flutter/services.dart';
 
 import 'hdr_composition.dart';
 
-/// Dart side of `windows/runner/hdr_video_window.cpp`: the window mpv renders
-/// HDR video into.
+/// Dart side of `windows/runner/hdr_video_window.cpp` and
+/// `linux/runner/hdr_video_window.cc`: the window mpv renders HDR video into.
 ///
-/// The runner owns nothing but the window's lifetime and geometry. mpv creates
-/// and owns the D3D11 swapchain once it is handed the HWND as `wid`, which is
-/// what gives `target-colorspace-hint` a swapchain to tag - the shared texture
-/// path has none.
+/// On Windows the runner owns nothing but the window's lifetime and geometry.
+/// mpv creates and owns the D3D11 swapchain once it is handed the HWND as
+/// `wid`, which is what gives `target-colorspace-hint` a swapchain to tag -
+/// the shared texture path has none.
+///
+/// Wayland has no `wid`, so on Linux the runner renders too: [attach] hands it
+/// the mpv core, and it draws through mpv's render API into a subsurface it
+/// tags for the output itself, reporting the result in [outputHdr].
 class HdrVideoWindow {
   HdrVideoWindow() {
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'monitorChanged') {
-        onMonitorChanged?.call();
+      switch (call.method) {
+        case 'monitorChanged':
+          onMonitorChanged?.call();
+        case 'outputChanged':
+          final args = call.arguments as Map<Object?, Object?>?;
+          outputHdr.value = args?['hdr'] == true;
       }
     });
   }
 
   static const MethodChannel _channel = MethodChannel('moonfin/hdr_video');
+
+  /// Linux only: whether the runner is presenting HDR, as it settled against
+  /// the compositor's preferred description. Null while nothing is attached.
+  final ValueNotifier<bool?> outputHdr = ValueNotifier<bool?>(null);
 
   /// Fired by the runner when the window crosses onto another monitor.
   ///
@@ -121,11 +133,40 @@ class HdrVideoWindow {
     await setVisible(false);
   }
 
+  /// Linux only: starts rendering the mpv core at [mpvHandle] into the
+  /// surface. media_kit's render context for that core must be gone first -
+  /// mpv allows one - and mpv's `vo` reinitialised afterwards to pick this one
+  /// up. Returns whether the render context was created.
+  Future<bool> attach(int mpvHandle) async {
+    if (_handle == null) return false;
+    try {
+      return await _channel.invokeMethod<bool>('attach', {
+            'mpv': mpvHandle,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Linux only: stops rendering and frees the render context. mpv's `vo`
+  /// must be off it first, or freeing waits on the core.
+  Future<void> detach() async {
+    if (_handle == null) return;
+    try {
+      await _channel.invokeMethod<bool>('detach');
+    } on PlatformException {
+      // Destroying the window stops the render thread as well.
+    }
+    outputHdr.value = null;
+  }
+
   Future<void> destroy() async {
     if (_handle == null) return;
     _handle = null;
     _geometry = null;
     _visible = false;
+    outputHdr.value = null;
     try {
       await _channel.invokeMethod<void>('destroy');
     } on PlatformException {

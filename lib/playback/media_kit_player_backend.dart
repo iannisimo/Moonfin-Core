@@ -1302,10 +1302,11 @@ class MediaKitPlayerBackend extends PlayerBackend
       // check belonged to a window that is gone, and reading the new one
       // mid-handover would tear it down.
       if (!hdrOutput.isEngaged || hdrOutput.window.handle != handle) return;
-      if (await _tryNativeGetProperty(native, 'current-vo') != 'gpu-next') {
-        // mpv would not build gpu-next on the window before the file opened.
-        // Fall back to engaging now that it has, as before.
-        debugPrint('[HDR] gpu-next refused before open; retrying after load');
+      if (await _tryNativeGetProperty(native, 'current-vo') !=
+          _nativeWindowVo) {
+        // mpv would not build its renderer on the window before the file
+        // opened. Fall back to engaging now that it has, as before.
+        debugPrint('[HDR] renderer refused before open; retrying after load');
         await _queueNativeRelease(_standDownNativeWindow);
       }
     }
@@ -1597,6 +1598,9 @@ class MediaKitPlayerBackend extends PlayerBackend
   /// callers can fall back to the session-level status.
   Future<bool?> isCurrentOutputHdr() async {
     if (!hdrOutput.isEngaged) return null;
+    // The runner tags the surface for the compositor's preferred description
+    // and says what it settled on; there is no display state to ask for.
+    if (PlatformDetection.isLinux) return hdrOutput.window.outputHdr.value;
     final native = _player.platform;
     if (native is! NativePlayer) return null;
     final (displayHdr, outputtingHdr) = await _readHdrOutputState(native);
@@ -1676,6 +1680,9 @@ class MediaKitPlayerBackend extends PlayerBackend
     int handle, {
     bool fileLoaded = true,
   }) async {
+    if (PlatformDetection.isLinux) {
+      return _handOverToLinuxSurface(native, fileLoaded: fileLoaded);
+    }
     // Swapping the video output tears down mpv's subtitle renderer and drops
     // the active track, so the selection is carried across by hand on every
     // path - re-selecting in the menu would not bring it back.
@@ -1798,6 +1805,8 @@ class MediaKitPlayerBackend extends PlayerBackend
   /// slowly. A display changed behind the app's back is not covered; that
   /// needs watching, which belongs on the runner's position heartbeat.
   void refreshNativeHdrForDisplayState() {
+    // The Linux runner follows the compositor's preferred description itself.
+    if (PlatformDetection.isLinux) return;
     if (!hdrOutput.isEngaged && !hdrOutput.status.value.isRevisitable) return;
     _scheduleDisplayRenegotiation(const Duration(milliseconds: 1500));
   }
@@ -1907,6 +1916,9 @@ class MediaKitPlayerBackend extends PlayerBackend
   /// points at a window about to be destroyed. The vo swap also drops mpv's
   /// subtitle renderer, so [sid] carries the active track across.
   Future<void> _restoreTexturePath(NativePlayer native, {String? sid}) async {
+    if (PlatformDetection.isLinux) {
+      return _restoreLinuxTexturePath(native, sid: sid);
+    }
     try {
       await _nativeSetProperty(native, 'wid', '0');
       // Survives the vo swap, so clear it rather than promise passthrough
@@ -1922,6 +1934,111 @@ class MediaKitPlayerBackend extends PlayerBackend
       // Nothing further to try; the diagnostics row reports the failure.
     }
   }
+
+  /// media_kit_video's own channel. Its Linux plugin keeps one video output,
+  /// and with it mpv's only render context, per mpv core, created and freed
+  /// through these calls.
+  static const MethodChannel _mediaKitVideoChannel = MethodChannel(
+    'com.alexmercerind/media_kit_video',
+  );
+
+  /// The renderer mpv runs while the native window has it: gpu-next on the
+  /// Windows swapchain, the render API (`libmpv`) on the Linux surface.
+  static String get _nativeWindowVo =>
+      PlatformDetection.isLinux ? 'libmpv' : 'gpu-next';
+
+  /// Moves mpv's output from media_kit's texture to the runner's Wayland
+  /// surface. mpv allows one render context per core, so media_kit's is freed
+  /// first, with `vo` off so nothing renders in between, and `vo` brought back
+  /// once the runner's context exists.
+  ///
+  /// Render quality is left as the texture path had it: the desktop overrides
+  /// already apply to all Linux playback, and a custom mpv.conf on top.
+  Future<bool> _handOverToLinuxSurface(
+    NativePlayer native, {
+    required bool fileLoaded,
+  }) async {
+    String? sid;
+    try {
+      sid = await _tryNativeGetProperty(native, 'sid');
+      await _captureNativeRenderState(native);
+      final mpv = await _player.handle;
+
+      await _nativeSetProperty(native, 'vo', 'null');
+      await _mediaKitVideoChannel.invokeMethod<void>(
+        'VideoOutputManager.Dispose',
+        {'handle': mpv.toString()},
+      );
+      if (!await hdrOutput.window.attach(mpv)) {
+        await _restoreTexturePath(native, sid: sid);
+        return false;
+      }
+      await _nativeSetProperty(native, 'vo', 'libmpv');
+      await _reapplyCustomMpvConfOverNativeWindow(native);
+
+      // Before a file opens mpv has no renderer and `current-vo` is empty;
+      // [_maybeEngageNativeHdr] checks it once the file has loaded.
+      if (fileLoaded) {
+        final vo = await _tryNativeGetProperty(native, 'current-vo');
+        if (vo != 'libmpv') {
+          await _restoreTexturePath(native, sid: sid);
+          return false;
+        }
+        await _restoreSubtitleState(native, sid);
+      }
+      return true;
+    } catch (_) {
+      await _restoreTexturePath(native, sid: sid);
+      return false;
+    }
+  }
+
+  /// Puts mpv back on media_kit's texture: the runner frees its render
+  /// context, and media_kit builds its video output again for the same core.
+  /// The [VideoController] keeps working, as media_kit hands it the new
+  /// texture through the same callback it got the first one from.
+  Future<void> _restoreLinuxTexturePath(
+    NativePlayer native, {
+    String? sid,
+  }) async {
+    try {
+      await _nativeSetProperty(native, 'vo', 'null');
+      await hdrOutput.window.detach();
+      final mpv = await _player.handle;
+      await _mediaKitVideoChannel.invokeMethod<void>(
+        'VideoOutputManager.Create',
+        {
+          'handle': mpv.toString(),
+          'configuration': {
+            'width': 'null',
+            'height': 'null',
+            'enableHardwareAcceleration': true,
+          },
+        },
+      );
+      // The controller still believes the old output has this size, so it
+      // would skip the resize; the new output starts at the video's own.
+      final size = _textureSize;
+      if (size != null) {
+        await _mediaKitVideoChannel.invokeMethod<void>(
+          'VideoOutputManager.SetSize',
+          {
+            'handle': mpv.toString(),
+            'width': size.$1.toString(),
+            'height': size.$2.toString(),
+          },
+        );
+      }
+      await _nativeSetProperty(native, 'vo', 'libmpv');
+      await _restoreNativeRenderState(native);
+      await _restoreSubtitleState(native, sid);
+    } catch (_) {
+      // Nothing further to try; the diagnostics row reports the failure.
+    }
+  }
+
+  /// The size last asked of media_kit's texture, when both sides were given.
+  (int, int)? _textureSize;
 
   /// Everything the native handover overwrites that outlives it: `gpu-api`
   /// plus the keys [_applyDesktopRenderQuality] replaces.
@@ -2048,6 +2165,11 @@ class MediaKitPlayerBackend extends PlayerBackend
     if (openPaused) {
       return;
     }
+    // The native surface renders instead of the texture, so the texture's
+    // first frame never comes and would read as a decoder failure.
+    if (hdrOutput.isEngaged) {
+      return;
+    }
     if (_prefs.get(UserPreferences.customMpvConfEnabled)) {
       return;
     }
@@ -2057,6 +2179,8 @@ class MediaKitPlayerBackend extends PlayerBackend
       );
       return;
     } on TimeoutException {
+      // Engaged while this was waiting.
+      if (hdrOutput.isEngaged) return;
       var hasVideoTrack = _player.state.tracks.video.isNotEmpty;
       if (!hasVideoTrack) {
         try {
@@ -2292,6 +2416,8 @@ class MediaKitPlayerBackend extends PlayerBackend
           cappedTextureSize(width: width, height: height, window: window) ??
           size;
     }
+    final (w, h) = size;
+    _textureSize = w != null && h != null ? (w, h) : null;
     try {
       await controller.setSize(width: size.$1, height: size.$2);
     } catch (_) {
@@ -4323,7 +4449,20 @@ class MediaKitPlayerBackend extends PlayerBackend
     _tracksChangedController.close();
     _playingGateChangedController.close();
     _subtitleLoadingStream.close();
-    unawaited(MpvPlayerRegistry.instance.dispose(_player));
+    unawaited(_disposePlayer());
+  }
+
+  Future<void> _disposePlayer() async {
+    // The Linux surface holds a render context on this mpv core, which must
+    // be freed before the core is destroyed.
+    if (PlatformDetection.isLinux && hdrOutput.window.handle != null) {
+      final native = _player.platform;
+      if (native is NativePlayer) {
+        await _tryNativeSetProperty(native, 'vo', 'null');
+      }
+      await hdrOutput.window.destroy();
+    }
+    await MpvPlayerRegistry.instance.dispose(_player);
   }
 }
 
